@@ -1,8 +1,18 @@
-import pandas as pd
-import yfinance as yf
-import requests
+import html
 import os
 import time
+
+import pandas as pd
+import requests
+import yfinance as yf
+
+# ==============================================================================
+# ⚙️ 第一階段改善版設定
+# ==============================================================================
+MARKET_TICKER = "^TWII"                 # 加權指數
+MIN_AVG_VOLUME_20 = 1_000_000           # 20日平均成交量至少 1,000 張
+MIN_AVG_TURNOVER_20 = 30_000_000        # 20日平均成交金額至少 3,000 萬元
+MAX_CANDIDATES_FOR_MULTITIMEFRAME = 80  # 先以日K評分排序，再下載多週期資料
 
 # ==============================================================================
 # 🇹🇼 台股全市場資料模組
@@ -14,19 +24,29 @@ def fetch_all_taiwan_market_tickers():
     headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
     all_tickers = []
     
-    try:
-        url_twse = "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL"
-        res = requests.get(url_twse, headers=headers, timeout=10)
-        if res.status_code == 200:
-            for item in res.json():
-                code = item.get("Code", "").strip()
-                name = item.get("Name", "").strip()
+    url_twse = "https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL"
+    for attempt in range(1, 4):
+        try:
+            res = requests.get(url_twse, headers=headers, timeout=15)
+            res.raise_for_status()
+            data = res.json()
+            if not isinstance(data, list):
+                raise ValueError(f"TWSE API 回傳格式異常: {type(data).__name__}")
+            for item in data:
+                code = str(item.get("Code", "")).strip()
+                name = str(item.get("Name", "")).strip()
                 if code.isdigit() and len(code) == 4:
                     ticker_id = f"{code}.TW"
                     all_tickers.append(ticker_id)
                     DYNAMIC_STOCK_NAMES[ticker_id] = name
-    except Exception as e:
-        print(f"⚠️ 撈取全市場名單異常: {e}")
+            if all_tickers:
+                break
+            raise ValueError("TWSE API 未回傳任何符合條件的股票代碼")
+        except Exception as e:
+            print(f"⚠️ 撈取全市場名單異常 (第 {attempt}/3 次): {e}")
+            all_tickers = []
+            if attempt < 3:
+                time.sleep(attempt * 2)
 
     if not all_tickers:
         backup_dict = {"2330.TW": "台積電", "2317.TW": "鴻海", "2454.TW": "聯發科"}
@@ -73,6 +93,348 @@ def check_above_ma60(df_daily):
         return c.iloc[-1] >= ma60
     except Exception:
         return False
+
+
+# ==============================================================================
+# 🧭 第一階段改善：大盤濾網、相對強度、量價確認、過熱排除與評分排序
+# ==============================================================================
+def normalize_ohlcv(df):
+    """將 yfinance 回傳格式整理成單一標的的 OHLCV DataFrame。"""
+    if df is None or len(df) == 0:
+        return pd.DataFrame()
+    result = df.copy()
+    if isinstance(result.columns, pd.MultiIndex):
+        result.columns = result.columns.get_level_values(0)
+    result = result.loc[:, ~result.columns.duplicated()]
+    rename_map = {c: str(c).strip().title() for c in result.columns}
+    result = result.rename(columns=rename_map)
+    for column in ["Open", "High", "Low", "Close", "Volume"]:
+        if column in result.columns:
+            result[column] = pd.to_numeric(result[column].squeeze(), errors="coerce")
+    if "Close" not in result.columns:
+        return pd.DataFrame()
+    result = result.dropna(subset=["Close"]).sort_index()
+    result = result[~result.index.duplicated(keep="last")]
+    return result
+
+
+def extract_ticker_df(full_df, ticker):
+    """從 yf.download 的批次結果取出單一標的。"""
+    if full_df is None or len(full_df) == 0:
+        return pd.DataFrame()
+    if isinstance(full_df.columns, pd.MultiIndex):
+        for level in range(full_df.columns.nlevels):
+            if ticker in full_df.columns.get_level_values(level):
+                return normalize_ohlcv(full_df.xs(ticker, axis=1, level=level))
+        # 單一標的下載時欄位可能是 (Price, Ticker)，直接正規化即可。
+        tickers_in_columns = set(full_df.columns.get_level_values(-1))
+        if len(tickers_in_columns) > 1:
+            return pd.DataFrame()
+    return normalize_ohlcv(full_df)
+
+
+def calculate_rsi(close_series, period=14):
+    close = close_series.squeeze().astype(float)
+    delta = close.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1 / period, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1 / period, adjust=False).mean()
+    rs = gain / loss.replace(0, pd.NA)
+    return (100 - (100 / (1 + rs))).fillna(50)
+
+
+def evaluate_market_regime(df_market):
+    """以加權指數位置與均線方向判斷市場環境。"""
+    df = normalize_ohlcv(df_market)
+    if len(df) < 70:
+        return {"label": "未知", "score": 0, "min_score": 65, "top_n": 15,
+                "close": None, "ma20": None, "ma60": None, "ret20": None}
+    close = df["Close"].astype(float)
+    ma20 = close.rolling(20).mean()
+    ma60 = close.rolling(60).mean()
+    checks = [
+        close.iloc[-1] > ma60.iloc[-1],
+        close.iloc[-1] > ma20.iloc[-1],
+        ma20.iloc[-1] > ma60.iloc[-1],
+        ma20.iloc[-1] > ma20.iloc[-6],
+    ]
+    score = int(sum(bool(x) for x in checks))
+    if score >= 3:
+        label, min_score, top_n = "多頭", 60, 20
+    elif score == 2:
+        label, min_score, top_n = "中性", 65, 15
+    else:
+        label, min_score, top_n = "空頭", 72, 10
+    return {
+        "label": label, "score": score, "min_score": min_score, "top_n": top_n,
+        "close": float(close.iloc[-1]), "ma20": float(ma20.iloc[-1]),
+        "ma60": float(ma60.iloc[-1]),
+        "ret20": float(close.iloc[-1] / close.iloc[-21] - 1),
+    }
+
+
+def calculate_daily_metrics(df_daily):
+    """計算單一標的的日K趨勢、量價、位置與風險指標。"""
+    df = normalize_ohlcv(df_daily)
+    required = ["Open", "High", "Low", "Close", "Volume"]
+    if len(df) < 70 or any(column not in df.columns for column in required):
+        return None
+    df = df.dropna(subset=required)
+    if len(df) < 70:
+        return None
+
+    close = df["Close"].astype(float)
+    open_ = df["Open"].astype(float)
+    high = df["High"].astype(float)
+    low = df["Low"].astype(float)
+    volume = df["Volume"].astype(float)
+
+    ma10 = close.rolling(10).mean()
+    ma20 = close.rolling(20).mean()
+    ma60 = close.rolling(60).mean()
+    macd_line, _, macd_hist = calculate_macd(close)
+    k_ser, d_ser = calculate_kd(df)
+    rsi = calculate_rsi(close)
+
+    latest_close = float(close.iloc[-1])
+    day_range = float(high.iloc[-1] - low.iloc[-1])
+    close_location = ((latest_close - float(low.iloc[-1])) / day_range) if day_range > 0 else 0.5
+    avg_volume_20 = float(volume.iloc[-21:-1].mean())
+    volume_ratio = float(volume.iloc[-1] / avg_volume_20) if avg_volume_20 > 0 else 0.0
+    avg_turnover_20 = float((close.iloc[-21:-1] * volume.iloc[-21:-1]).mean())
+    prior_high_20 = float(high.iloc[-21:-1].max())
+    prior_high_60 = float(high.iloc[-61:-1].max())
+    recent_high_10 = float(high.iloc[-10:].max())
+    bias_ma20 = (latest_close / float(ma20.iloc[-1]) - 1) * 100
+    bias_ma60 = (latest_close / float(ma60.iloc[-1]) - 1) * 100
+    rsi_value = float(rsi.iloc[-1])
+    k_value = float(k_ser.iloc[-1])
+
+    is_breakout = latest_close >= prior_high_20 * 0.995 and volume_ratio >= 1.2
+    pullback_from_high = (latest_close / recent_high_10 - 1) * 100
+    is_pullback = (
+        latest_close >= float(ma60.iloc[-1])
+        and -3 <= bias_ma20 <= 4
+        and pullback_from_high <= -3
+        and 40 <= rsi_value <= 65
+    )
+    if bias_ma20 > 12 or rsi_value > 78 or k_value > 88:
+        setup = "過熱觀察"
+    elif is_breakout:
+        setup = "突破型"
+    elif is_pullback:
+        setup = "回檔型"
+    else:
+        setup = "趨勢延續"
+
+    severe_overheat = bias_ma20 > 18 or rsi_value > 85 or k_value > 92
+    distribution_risk = (
+        volume_ratio > 2.5 and close_location < 0.35
+        and latest_close < float(open_.iloc[-1])
+    )
+
+    # ATR 僅供報告呈現波動風險，不直接作為買賣訊號。
+    prev_close = close.shift(1)
+    true_range = pd.concat([
+        high - low,
+        (high - prev_close).abs(),
+        (low - prev_close).abs(),
+    ], axis=1).max(axis=1)
+    atr14 = float(true_range.rolling(14).mean().iloc[-1])
+
+    return {
+        "close": latest_close,
+        "prev_close": float(close.iloc[-2]),
+        "open": float(open_.iloc[-1]),
+        "ma10": float(ma10.iloc[-1]),
+        "ma20": float(ma20.iloc[-1]),
+        "ma60": float(ma60.iloc[-1]),
+        "ma60_slope_pct": float((ma60.iloc[-1] / ma60.iloc[-11] - 1) * 100),
+        "ret20": float(close.iloc[-1] / close.iloc[-21] - 1),
+        "ret60": float(close.iloc[-1] / close.iloc[-61] - 1),
+        "rs_pct20": 50.0,
+        "rs_pct60": 50.0,
+        "avg_volume_20": avg_volume_20,
+        "volume_ratio": volume_ratio,
+        "avg_turnover_20": avg_turnover_20,
+        "close_location": float(close_location),
+        "prior_high_20": prior_high_20,
+        "prior_high_60": prior_high_60,
+        "bias_ma20": float(bias_ma20),
+        "bias_ma60": float(bias_ma60),
+        "rsi": rsi_value,
+        "k": k_value,
+        "d": float(d_ser.iloc[-1]),
+        "macd": float(macd_line.iloc[-1]),
+        "macd_hist": float(macd_hist.iloc[-1]),
+        "macd_hist_prev": float(macd_hist.iloc[-2]),
+        "atr14": atr14,
+        "setup": setup,
+        "severe_overheat": bool(severe_overheat),
+        "distribution_risk": bool(distribution_risk),
+    }
+
+
+def assign_relative_strength_percentiles(metrics_by_ticker):
+    """在全市場有效標的中，計算20日與60日報酬百分位。"""
+    if not metrics_by_ticker:
+        return
+    for return_key, percentile_key in [("ret20", "rs_pct20"), ("ret60", "rs_pct60")]:
+        returns = pd.Series({
+            ticker: metrics[return_key]
+            for ticker, metrics in metrics_by_ticker.items()
+            if metrics is not None and pd.notna(metrics.get(return_key))
+        }, dtype=float)
+        if returns.empty:
+            continue
+        percentiles = returns.rank(pct=True) * 100
+        for ticker, percentile in percentiles.items():
+            metrics_by_ticker[ticker][percentile_key] = float(percentile)
+
+
+def score_daily_metrics(metrics):
+    """
+    日K基礎評分滿分90分：趨勢25、相對強度25、量價20、進場位置20。
+    其餘10分留給日／60分／30分多週期共振。
+    """
+    reasons, flags = [], []
+    trend_score = 0.0
+    if metrics["close"] > metrics["ma20"]:
+        trend_score += 5
+        reasons.append("站上20日線")
+    elif metrics["close"] > metrics["ma60"]:
+        trend_score += 2
+    if metrics["ma20"] > metrics["ma60"]:
+        trend_score += 5
+        reasons.append("均線多頭排列")
+    if metrics["ma60_slope_pct"] > 0:
+        trend_score += 5
+    elif metrics["ma60_slope_pct"] > -0.5:
+        trend_score += 2
+    if metrics["macd"] > 0:
+        trend_score += 5
+    if 50 <= metrics["k"] <= 85 and metrics["k"] >= metrics["d"]:
+        trend_score += 5
+    elif 35 <= metrics["k"] < 50:
+        trend_score += 3
+    elif metrics["k"] > 90:
+        flags.append("KD過熱")
+
+    rs_score = 12.5 * metrics["rs_pct20"] / 100 + 12.5 * metrics["rs_pct60"] / 100
+    if metrics["rs_pct20"] >= 80 and metrics["rs_pct60"] >= 80:
+        reasons.append("相對強度領先")
+    elif metrics["rs_pct60"] >= 80:
+        reasons.append("60日相對強勢")
+
+    volume_score = 0.0
+    ratio = metrics["volume_ratio"]
+    if metrics["setup"] == "突破型":
+        if 1.3 <= ratio <= 3.5:
+            volume_score += 8
+            reasons.append("突破量能確認")
+        elif 1.0 <= ratio < 1.3:
+            volume_score += 5
+        elif ratio > 3.5:
+            volume_score += 3
+            flags.append("爆量需防追高")
+        else:
+            volume_score += 1
+    elif metrics["setup"] == "回檔型":
+        if 0.5 <= ratio <= 1.1:
+            volume_score += 7
+            reasons.append("回檔量縮")
+        elif 1.1 < ratio <= 1.8:
+            volume_score += 5
+        elif ratio > 2.5:
+            volume_score += 2
+            flags.append("回檔爆量")
+        else:
+            volume_score += 3
+    else:
+        if 0.9 <= ratio <= 2.5:
+            volume_score += 7
+        elif 0.6 <= ratio < 0.9 or 2.5 < ratio <= 3.5:
+            volume_score += 4
+        elif ratio > 3.5:
+            volume_score += 2
+            flags.append("異常爆量")
+        else:
+            volume_score += 2
+
+    if metrics["close_location"] >= 0.75:
+        volume_score += 6
+        reasons.append("收盤接近高點")
+    elif metrics["close_location"] >= 0.55:
+        volume_score += 4
+    elif metrics["close_location"] >= 0.35:
+        volume_score += 2
+    if metrics["close"] > metrics["open"] and metrics["close"] > metrics["prev_close"]:
+        volume_score += 3
+    elif metrics["close"] > metrics["prev_close"]:
+        volume_score += 2
+    if metrics["avg_turnover_20"] >= 100_000_000:
+        volume_score += 3
+    elif metrics["avg_turnover_20"] >= 50_000_000:
+        volume_score += 2
+    elif metrics["avg_turnover_20"] >= MIN_AVG_TURNOVER_20:
+        volume_score += 1
+
+    position_score = 0.0
+    bias20 = metrics["bias_ma20"]
+    if -2 <= bias20 <= 6:
+        position_score += 8
+        reasons.append("進場位置未過熱")
+    elif 6 < bias20 <= 10:
+        position_score += 6
+    elif 10 < bias20 <= 15:
+        position_score += 3
+        flags.append("乖離20日線偏高")
+    elif -5 <= bias20 < -2:
+        position_score += 4
+    elif bias20 > 15:
+        flags.append("乖離20日線過高")
+    else:
+        position_score += 1
+
+    bias60 = metrics["bias_ma60"]
+    if 0 <= bias60 <= 15:
+        position_score += 4
+    elif 15 < bias60 <= 25:
+        position_score += 2
+    elif bias60 > 30:
+        flags.append("乖離季線過高")
+
+    if 50 <= metrics["rsi"] <= 72:
+        position_score += 5
+    elif 42 <= metrics["rsi"] < 50 or 72 < metrics["rsi"] <= 78:
+        position_score += 3
+    elif 78 < metrics["rsi"] <= 85:
+        position_score += 1
+        flags.append("RSI偏熱")
+
+    if metrics["setup"] in ("突破型", "回檔型"):
+        position_score += 3
+    elif metrics["setup"] == "趨勢延續":
+        position_score += 2
+    else:
+        flags.append("短線過熱")
+
+    if metrics["severe_overheat"]:
+        flags.append("嚴重過熱已排除排名")
+    if metrics["distribution_risk"]:
+        flags.append("爆量收低疑似出貨已排除排名")
+
+    components = {
+        "trend": trend_score,
+        "relative_strength": rs_score,
+        "volume_price": volume_score,
+        "position": position_score,
+    }
+    return {
+        "base_score": float(sum(components.values())),
+        "components": components,
+        "reasons": reasons,
+        "flags": flags,
+    }
 
 # ==============================================================================
 # 🎯 核心策略檢測邏輯
@@ -180,7 +542,7 @@ def send_telegram_message(message, max_length=3500):
         time.sleep(0.5)
 
 def format_stock_label(ticker, close_price):
-    name_zh = DYNAMIC_STOCK_NAMES.get(ticker, "")
+    name_zh = html.escape(DYNAMIC_STOCK_NAMES.get(ticker, ""))
     price_str = f"[{close_price:.1f}元]" if not pd.isna(close_price) else ""
     if name_zh:
         return f"<code>{ticker}</code>(<i>{name_zh}</i>){price_str}"
@@ -193,29 +555,69 @@ if __name__ == "__main__":
     now_tw = pd.Timestamp.now(tz='UTC').tz_convert('Asia/Taipei')
     tw_time_str = now_tw.strftime('%Y-%m-%d %H:%M:%S')
 
-    print("🚀 啟動【台股盤後選股報告（5000張 + 季線 + 月週長多前置過濾）】...")
+    print("🚀 啟動【台股盤後選股報告｜第一階段改善版】...")
     tech_scan_pool = fetch_all_taiwan_market_tickers()
-    if not tech_scan_pool: exit()
+    if not tech_scan_pool:
+        raise SystemExit("無法取得台股名單，程式結束。")
 
-    print("⏳ 步驟 1: 下載全市場日K數據，過濾當日成交量 < 5000張 & 未站上季線...")
-    full_df_daily = yf.download(tech_scan_pool, period="1y", interval="1d", progress=False, auto_adjust=True)
-    
-    qualified_tickers = []
+    print("⏳ 步驟 1: 下載加權指數與全市場日K，計算大盤環境、相對強度與日K評分...")
+    market_df = yf.download(
+        MARKET_TICKER, period="1y", interval="1d", progress=False, auto_adjust=True
+    )
+    market_regime = evaluate_market_regime(market_df)
+    print(
+        f"🧭 大盤環境: {market_regime['label']} "
+        f"({market_regime['score']}/4)，入選門檻 {market_regime['min_score']} 分，"
+        f"最多列出 {market_regime['top_n']} 檔。"
+    )
+
+    full_df_daily = yf.download(
+        tech_scan_pool, period="1y", interval="1d", progress=False, auto_adjust=True
+    )
+
+    metrics_by_ticker = {}
+    daily_df_by_ticker = {}
     for ticker in tech_scan_pool:
         try:
-            df_d = full_df_daily if len(tech_scan_pool) == 1 else full_df_daily.xs(ticker, axis=1, level=1)
-            v_daily = df_d['Volume'].squeeze()
-            # 1. 當日成交量 >= 5,000張 (5,000,000股) & 2. 站上季線 (MA60)
-            if len(v_daily) >= 1 and (v_daily.iloc[-1] >= 5000000) and check_above_ma60(df_d):
-                qualified_tickers.append(ticker)
+            df_d = extract_ticker_df(full_df_daily, ticker)
+            metrics = calculate_daily_metrics(df_d)
+            if metrics is not None:
+                metrics_by_ticker[ticker] = metrics
+                daily_df_by_ticker[ticker] = df_d
         except Exception:
             continue
 
-    print(f"🎯 通過「5000張 + 站上季線」股票共 {len(qualified_tickers)} 檔。")
-    
+    assign_relative_strength_percentiles(metrics_by_ticker)
+
+    preliminary = []
+    for ticker, metrics in metrics_by_ticker.items():
+        score_info = score_daily_metrics(metrics)
+        metrics.update(score_info)
+        liquid_enough = (
+            metrics["avg_volume_20"] >= MIN_AVG_VOLUME_20
+            and metrics["avg_turnover_20"] >= MIN_AVG_TURNOVER_20
+        )
+        if (
+            liquid_enough
+            and metrics["close"] >= metrics["ma60"]
+            and not metrics["severe_overheat"]
+            and not metrics["distribution_risk"]
+            and metrics["base_score"] >= 45
+        ):
+            preliminary.append((ticker, metrics))
+
+    preliminary.sort(key=lambda item: item[1]["base_score"], reverse=True)
+    qualified_tickers = [
+        ticker for ticker, _ in preliminary[:MAX_CANDIDATES_FOR_MULTITIMEFRAME]
+    ]
+    print(
+        f"🎯 日K初篩通過 {len(preliminary)} 檔，"
+        f"取評分前 {len(qualified_tickers)} 檔進行多週期檢測。"
+    )
+
     set_day, set_60m, set_30m, set_rev = set(), set(), set(), set()
     label_map = {}
-
+    ranked_candidates = []
     strat1_matches, strat2_matches, strat3_matches, strat6_matches = [], [], [], []
 
     if qualified_tickers:
@@ -225,64 +627,111 @@ if __name__ == "__main__":
         full_df_weekly = yf.download(qualified_tickers, period="2y", interval="1wk", progress=False, auto_adjust=True)
         full_df_monthly = yf.download(qualified_tickers, period="5y", interval="1mo", progress=False, auto_adjust=True)
 
-        print("⏳ 步驟 3: 執行長線前置條件 (月K & 週K) 與短線策略檢測...")
+        print("⏳ 步驟 3: 執行月週長多過濾、短線策略與最終評分...")
         for ticker in qualified_tickers:
             try:
-                df_d = full_df_daily if len(qualified_tickers) == 1 else full_df_daily.xs(ticker, axis=1, level=1)
-                df_m30 = full_df_30m if len(qualified_tickers) == 1 else full_df_30m.xs(ticker, axis=1, level=1)
-                df_m60 = full_df_60m if len(qualified_tickers) == 1 else full_df_60m.xs(ticker, axis=1, level=1)
-                df_w = full_df_weekly if len(qualified_tickers) == 1 else full_df_weekly.xs(ticker, axis=1, level=1)
-                df_m = full_df_monthly if len(qualified_tickers) == 1 else full_df_monthly.xs(ticker, axis=1, level=1)
+                df_d = daily_df_by_ticker[ticker]
+                df_m30 = extract_ticker_df(full_df_30m, ticker)
+                df_m60 = extract_ticker_df(full_df_60m, ticker)
+                df_w = extract_ticker_df(full_df_weekly, ticker)
+                df_m = extract_ticker_df(full_df_monthly, ticker)
 
-                if df_d.empty or df_m30.empty or df_m60.empty or df_w.empty or df_m.empty: continue
+                if df_d.empty or df_m30.empty or df_m60.empty or df_w.empty or df_m.empty:
+                    continue
 
-                # 前置過濾條件：原策略一（月K MACD > 0 & KD > 20）與 原策略二（週K MACD > 0 & KD > 50）
                 pass_monthly = check_macd_gt_zero_and_kd_above(df_m, min_kd_val=20)
                 pass_weekly = check_macd_gt_zero_and_kd_above(df_w, min_kd_val=50)
                 if not (pass_monthly and pass_weekly):
                     continue
 
-                latest_price = float(df_d['Close'].squeeze().iloc[-1])
-                stock_label = format_stock_label(ticker, latest_price)
+                metrics = metrics_by_ticker[ticker]
+                stock_label = format_stock_label(ticker, metrics["close"])
                 label_map[ticker] = stock_label
 
-                # 【策略一】日K MACD > 0 & KD > 20
+                resonance_score = 0
                 if check_macd_gt_zero_and_kd_above(df_d, min_kd_val=20):
                     set_day.add(ticker)
                     strat1_matches.append(stock_label)
-
-                # 【策略二】60分K MACD趨向0軸向上 & KD > 20
+                    resonance_score += 4
                 if check_macd_up_and_kd_above(df_m60, min_kd_val=20):
                     set_60m.add(ticker)
                     strat2_matches.append(stock_label)
-
-                # 【策略三】30分K MACD趨向0軸向上 & KD > 20
+                    resonance_score += 3
                 if check_macd_up_and_kd_above(df_m30, min_kd_val=20):
                     set_30m.add(ticker)
                     strat3_matches.append(stock_label)
-
-                # 【策略六】長多短急轉折（月週MACD>0 + 日60k綠柱縮 + 30k跌後反彈）
+                    resonance_score += 2
                 if check_short_reversal(df_m, df_w, df_d, df_m60, df_m30):
                     set_rev.add(ticker)
                     strat6_matches.append(stock_label)
+                    resonance_score += 1
 
+                final_score = min(100.0, metrics["base_score"] + resonance_score)
+                ranked_candidates.append({
+                    "ticker": ticker,
+                    "label": stock_label,
+                    "score": final_score,
+                    "resonance_score": resonance_score,
+                    "metrics": metrics,
+                })
             except Exception:
                 continue
 
-    # --------------------------------------------------------------------------
-    # 🔍 步驟 4: 計算重疊策略 (策略四 & 策略五)
-    # --------------------------------------------------------------------------
-    set4_intersection = set_day & set_60m             # 策略四：日分時共振 (策略一 ∩ 策略二)
-    set5_intersection = set_day & set_60m & set_30m   # 策略五：全短線共振 (策略一 ∩ 策略二 ∩ 策略三)
+    ranked_candidates.sort(key=lambda item: item["score"], reverse=True)
+    selected_candidates = [
+        item for item in ranked_candidates
+        if item["score"] >= market_regime["min_score"]
+    ][:market_regime["top_n"]]
+    # 若無標的達門檻，仍列出最接近的5檔供觀察，但明確標示未達門檻。
+    display_candidates = selected_candidates or ranked_candidates[:5]
 
-    strat4_matches = [label_map[t] for t in sorted(list(set4_intersection)) if t in label_map]
-    strat5_matches = [label_map[t] for t in sorted(list(set5_intersection)) if t in label_map]
+    set4_intersection = set_day & set_60m
+    set5_intersection = set_day & set_60m & set_30m
+    strat4_matches = [label_map[t] for t in sorted(set4_intersection) if t in label_map]
+    strat5_matches = [label_map[t] for t in sorted(set5_intersection) if t in label_map]
 
-    # 📝 建立 Telegram 報告內容
-    tw_msg = f"🇹🇼 <b>【台股盤後精選策略報告】</b>\n"
-    tw_msg += f"🛡️ <i>基礎過濾：量 &ge; 5000張 / 站上季線 / 月K(MACD&gt;0,KD&gt;20) / 週K(MACD&gt;0,KD&gt;50)</i>\n"
+    if market_regime["close"] is not None:
+        market_line = (
+            f"🧭 大盤環境：<b>{market_regime['label']}</b> "
+            f"({market_regime['score']}/4)｜指數 {market_regime['close']:.0f}｜"
+            f"20日報酬 {market_regime['ret20'] * 100:+.1f}%｜"
+            f"入選門檻 {market_regime['min_score']} 分\n"
+        )
+    else:
+        market_line = "🧭 大盤環境：未知（指數資料不足，採中性門檻）\n"
+
+    tw_msg = "🇹🇼 <b>【台股盤後精選策略報告｜第一階段改善版】</b>\n"
+    tw_msg += market_line
+    tw_msg += (
+        "🛡️ <i>基礎過濾：20日均量≥1000張 / 20日均成交額≥3000萬 / 站上季線 / "
+        "月K(MACD&gt;0,KD&gt;20) / 週K(MACD&gt;0,KD&gt;50) / 排除嚴重過熱與爆量收低</i>\n"
+    )
     tw_msg += f"⏰ 時間: {tw_time_str}\n───────────────────\n\n"
-    
+
+    if selected_candidates:
+        tw_msg += f"🏆 <b>【綜合評分前 {len(selected_candidates)} 名】</b>\n"
+    elif display_candidates:
+        tw_msg += "👀 <b>【未達入選門檻，僅列最接近的觀察標的】</b>\n"
+    else:
+        tw_msg += "🏆 <b>【綜合評分排名】</b>\n↳ 今日無符合標的。 💤\n"
+
+    for rank, item in enumerate(display_candidates, start=1):
+        metrics = item["metrics"]
+        reasons = "、".join(metrics["reasons"][:4]) or "綜合條件較佳"
+        flags = "、".join(metrics["flags"][:3])
+        tw_msg += (
+            f"{rank}. {item['label']} <b>{item['score']:.0f}分</b>｜{metrics['setup']}\n"
+            f"   RS百分位20/60日 {metrics['rs_pct20']:.0f}/{metrics['rs_pct60']:.0f}｜"
+            f"量比 {metrics['volume_ratio']:.1f}｜乖離MA20 {metrics['bias_ma20']:+.1f}%｜"
+            f"RSI {metrics['rsi']:.0f}｜ATR {metrics['atr14']:.1f}\n"
+            f"   理由：{html.escape(reasons)}"
+        )
+        if flags:
+            tw_msg += f"｜風險：{html.escape(flags)}"
+        tw_msg += "\n"
+    if display_candidates:
+        tw_msg += "\n"
+
     tw_msg += "📈 <b>【策略一】日K MACD &gt; 0 & KD &gt; 20</b>\n↳ " + (", ".join(strat1_matches) if strat1_matches else "今日無符合標的。 💤") + "\n\n"
     tw_msg += "📈 <b>【策略二】60分K MACD趨向0軸向上 & KD &gt; 20</b>\n↳ " + (", ".join(strat2_matches) if strat2_matches else "今日無符合標的。 💤") + "\n\n"
     tw_msg += "📈 <b>【策略三】30分K MACD趨向0軸向上 & KD &gt; 20</b>\n↳ " + (", ".join(strat3_matches) if strat3_matches else "今日無符合標的。 💤") + "\n\n"
@@ -290,5 +739,6 @@ if __name__ == "__main__":
     tw_msg += "🔥 <b>【策略五】全短線極致共振 (策略一 ∩ 策略二 ∩ 策略三)</b>\n↳ " + (", ".join(strat5_matches) if strat5_matches else "今日無符合標的。 💤") + "\n\n"
     tw_msg += "⚡ <b>【策略六】長多短急轉折 (日60k綠柱縮 + 30k跌後反彈)</b>\n↳ " + (", ".join(strat6_matches) if strat6_matches else "今日無符合標的。 💤") + "\n"
 
+    print(tw_msg)
     send_telegram_message(tw_msg)
-    print("✅ 精選策略選股報告發送完畢！")
+    print("✅ 第一階段改善版選股報告處理完畢！")
