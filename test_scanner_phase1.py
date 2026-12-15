@@ -108,3 +108,76 @@ class PhaseOneTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TelegramDeliveryTests(unittest.TestCase):
+    def test_long_strategy_line_is_split_within_limit(self):
+        labels = [f"<code>{1000+i}.TW</code>(<i>股票{i}</i>)[100.0元]" for i in range(200)]
+        message = "策略\n↳ " + ", ".join(labels) + "\n"
+        chunks = scanner.split_telegram_message(message, max_length=3500)
+        self.assertGreater(len(chunks), 1)
+        self.assertTrue(all(len(chunk) <= 3500 for chunk in chunks))
+
+    def test_missing_telegram_settings_raise(self):
+        import os
+        from unittest.mock import patch
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(RuntimeError):
+                scanner.send_telegram_message("test")
+
+    def test_telegram_http_failure_raises(self):
+        import os
+        from unittest.mock import Mock, patch
+        response = Mock(status_code=400, text="Bad Request: message is too long")
+        env = {"TG_BOT_TOKEN": "test-token", "TG_CHAT_ID": "123"}
+        with patch.dict(os.environ, env, clear=True), patch.object(
+            scanner.requests, "post", return_value=response
+        ):
+            with self.assertRaises(RuntimeError):
+                scanner.send_telegram_message("test")
+
+
+class ScheduleGuardTests(unittest.TestCase):
+    def _tw(self, text):
+        from datetime import datetime
+        return datetime.fromisoformat(text).replace(tzinfo=scanner.TAIPEI_TZ)
+
+    def test_dispatch_always_allowed(self):
+        allowed, _ = scanner.should_send_report(
+            "workflow_dispatch", self._tw("2026-12-15T10:42:00")  # 週二盤中
+        )
+        self.assertTrue(allowed)
+
+    def test_schedule_in_backup_window_allowed(self):
+        allowed, _ = scanner.should_send_report(
+            "schedule", self._tw("2026-12-15T16:10:00")  # 週二 16:10
+        )
+        self.assertTrue(allowed)
+
+    def test_schedule_delayed_to_next_morning_blocked(self):
+        allowed, reason = scanner.should_send_report(
+            "schedule", self._tw("2026-12-15T10:42:00")  # 延遲到隔天盤中
+        )
+        self.assertFalse(allowed)
+        self.assertIn("跳過", reason)
+
+    def test_schedule_at_primary_time_blocked_as_backup_only(self):
+        # 14:40 由 Muse dispatch 負責；schedule 在此時間執行視為重複，跳過。
+        allowed, _ = scanner.should_send_report(
+            "schedule", self._tw("2026-12-15T14:40:00")
+        )
+        self.assertFalse(allowed)
+
+    def test_schedule_weekend_blocked(self):
+        allowed, _ = scanner.should_send_report(
+            "schedule", self._tw("2026-12-19T16:10:00")  # 週六
+        )
+        self.assertFalse(allowed)
+
+    def test_schedule_window_boundaries(self):
+        self.assertTrue(scanner.should_send_report(
+            "schedule", self._tw("2026-12-15T15:50:00"))[0])
+        self.assertTrue(scanner.should_send_report(
+            "schedule", self._tw("2026-12-15T17:30:00"))[0])
+        self.assertFalse(scanner.should_send_report(
+            "schedule", self._tw("2026-12-15T17:31:00"))[0])

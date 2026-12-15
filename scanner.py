@@ -1,6 +1,8 @@
 import html
 import os
 import time
+from datetime import datetime, time as dt_time
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import requests
@@ -506,40 +508,121 @@ def check_short_reversal(df_m, df_w, df_d, df_m60, df_m30):
         return False
 
 # ==============================================================================
+# 🕐 排程時間守衛
+# ==============================================================================
+# 主要觸發改由 Muse 於台北時間週一至週五 14:40 以 workflow_dispatch 啟動；
+# GitHub schedule 僅作備援，cron 移至 16:10（08:10 UTC）。schedule 事件只在
+# 台北時間週一至週五 15:50–17:30 的盤後備援窗口內才發送報告：若 GitHub
+# 排程如近期般延遲 15–20 小時、拖到隔天清晨或盤中才執行，守衛會直接跳過，
+# 避免用盤中/過期資料送出報告。workflow_dispatch（手動或 Muse 主動觸發）
+# 不受守衛限制。
+SCHEDULE_GUARD_START = dt_time(15, 50)
+SCHEDULE_GUARD_END = dt_time(17, 30)
+TAIPEI_TZ = ZoneInfo("Asia/Taipei")
+
+
+def should_send_report(event_name, now=None):
+    """Decide whether this run may send the Telegram report.
+
+    Returns (allowed, reason). Only `schedule` events are guarded;
+    `workflow_dispatch` and local runs are always allowed.
+    """
+    if event_name != "schedule":
+        return True, f"事件 {event_name or 'local'} 不受排程時間守衛限制"
+    if now is None:
+        now = datetime.now(TAIPEI_TZ)
+    now_tw = now.astimezone(TAIPEI_TZ)
+    if now_tw.weekday() >= 5:
+        return False, (
+            f"schedule 事件於台北時間 {now_tw:%Y-%m-%d %H:%M}（週末）執行，"
+            "不在週一至週五盤後備援窗口，跳過發送以免過期報告"
+        )
+    if not (SCHEDULE_GUARD_START <= now_tw.time() <= SCHEDULE_GUARD_END):
+        return False, (
+            f"schedule 事件於台北時間 {now_tw:%Y-%m-%d %H:%M} 執行，"
+            f"不在備援窗口 {SCHEDULE_GUARD_START:%H:%M}–{SCHEDULE_GUARD_END:%H:%M}，"
+            "疑似 GitHub 排程延遲，跳過發送以免過期/重複報告"
+        )
+    return True, f"schedule 事件於台北時間 {now_tw:%Y-%m-%d %H:%M} 執行，位於備援窗口內"
+
+
+# ==============================================================================
 # 💬 Telegram 發送模組
 # ==============================================================================
+def split_telegram_message(message, max_length=3500):
+    """Split a report into Telegram-sized chunks.
+
+    Strategy sections join many stock labels into one very long line, so
+    splitting only on newlines can still produce a chunk over Telegram's
+    limit. Prefer splitting long lines at ", " between labels, and never
+    return a chunk longer than max_length.
+    """
+    chunks = []
+    current = ""
+
+    def flush():
+        nonlocal current
+        if current:
+            chunks.append(current)
+            current = ""
+
+    for line in message.split("\n"):
+        remaining = line
+        while True:
+            room = max_length - len(current) - 1  # room plus the newline
+            if len(remaining) <= room:
+                current += remaining + "\n"
+                break
+            if room <= 0:
+                flush()
+                continue
+            cut = remaining.rfind(", ", 0, room)
+            if cut > 0:
+                current += remaining[:cut] + ",\n"
+                remaining = remaining[cut + 2:]
+            else:
+                # Hard split as a last resort, backing off so an HTML tag
+                # is not cut in half.
+                cut = room
+                open_tag = remaining.rfind("<", 0, cut)
+                close_tag = remaining.rfind(">", 0, cut)
+                if open_tag > close_tag and open_tag > 0:
+                    cut = open_tag
+                current += remaining[:cut] + "\n"
+                remaining = remaining[cut:]
+            flush()
+    flush()
+    return chunks
+
+
 def send_telegram_message(message, max_length=3500):
     bot_token = os.environ.get("TG_BOT_TOKEN")
     chat_id = os.environ.get("TG_CHAT_ID")
-    if not bot_token or not chat_id: return
-    
+    if not bot_token or not chat_id:
+        raise RuntimeError("缺少 TG_BOT_TOKEN 或 TG_CHAT_ID，Telegram 報告未送出")
+
     bot_token = str(bot_token).strip()
     chat_id = str(chat_id).strip()
-    if bot_token.lower().startswith("bot"): bot_token = bot_token[3:]
+    if bot_token.lower().startswith("bot"):
+        bot_token = bot_token[3:]
 
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-
-    lines = message.split("\n")
-    chunks = []
-    current_chunk = ""
-
-    for line in lines:
-        if len(current_chunk) + len(line) + 1 > max_length:
-            chunks.append(current_chunk)
-            current_chunk = line + "\n"
-        else:
-            current_chunk += line + "\n"
-    if current_chunk:
-        chunks.append(current_chunk)
+    chunks = split_telegram_message(message, max_length=max_length)
 
     for idx, chunk in enumerate(chunks):
         payload = {"chat_id": chat_id, "text": chunk, "parse_mode": "HTML"}
-        try:
-            res = requests.post(url, json=payload, timeout=10)
-            print(f"📢 TG 發送狀態碼 ({idx+1}/{len(chunks)}): {res.status_code}")
-        except Exception as e:
-            print(f"❌ Telegram 發送異常: {e}")
+        res = requests.post(url, json=payload, timeout=10)
+        print(f"📢 TG 發送狀態碼 ({idx+1}/{len(chunks)}): {res.status_code}")
+        if res.status_code != 200:
+            # Fail the workflow visibly instead of reporting success when
+            # the report never reached Telegram.
+            raise RuntimeError(
+                f"Telegram 發送失敗 ({idx+1}/{len(chunks)})："
+                f"HTTP {res.status_code} {res.text[:300]}"
+            )
         time.sleep(0.5)
+    return True
+
 
 def format_stock_label(ticker, close_price):
     name_zh = html.escape(DYNAMIC_STOCK_NAMES.get(ticker, ""))
@@ -552,6 +635,12 @@ def format_stock_label(ticker, close_price):
 # 🚀 主程式
 # ==============================================================================
 if __name__ == "__main__":
+    _allowed, _reason = should_send_report(os.environ.get("GITHUB_EVENT_NAME", ""))
+    print(f"🕐 時間守衛：{_reason}")
+    if not _allowed:
+        print("⏭️ 本次排程執行已跳過，不下載資料、不發送 Telegram 報告。")
+        raise SystemExit(0)
+
     now_tw = pd.Timestamp.now(tz='UTC').tz_convert('Asia/Taipei')
     tw_time_str = now_tw.strftime('%Y-%m-%d %H:%M:%S')
 
