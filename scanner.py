@@ -478,6 +478,105 @@ def check_macd_up_and_kd_above(df_single, min_kd_val=20):
     except Exception:
         return False
 
+def check_ma20_rebound(df_daily):
+    """精準拉回（源自 trytrytry，條件收緊版）的日K檢測。
+
+    月/週長線多頭由主程式既有的 pass_monthly/pass_weekly 判斷
+    （月K MACD>0,KD>20；週K MACD>0,KD>50），此函數只檢測日K部分：
+    - MA20 斜率向上（今日 MA20 > 5 日前 MA20）
+    - 近 3 日內低點觸及 MA20（low <= 當日 MA20 * 1.005）
+    - 今日收盤站回 MA20 之上，且距 MA20 不超過 +3%（避免追高；
+      trytrytry 原版允許收盤在 MA20 下方 1.5% 也算，收緊版不允許）
+    - 量能：近 3 日均量 <= 前 20 日均量（回檔量縮），或今日量比
+      >= 1.2 且收紅（站回量能確認），兩者擇一
+    - 日K MACD 柱狀體綠柱縮小（hist<0 且高於前一日）或翻紅
+    流動性與嚴重過熱排除由主程式的候選池過濾統一處理。
+    """
+    try:
+        df = normalize_ohlcv(df_daily)
+        required = ["Open", "Low", "Close", "Volume"]
+        if len(df) < 35 or any(column not in df.columns for column in required):
+            return False
+        df = df.dropna(subset=required)
+        if len(df) < 35:
+            return False
+
+        close = df["Close"].astype(float)
+        low = df["Low"].astype(float)
+        open_ = df["Open"].astype(float)
+        volume = df["Volume"].astype(float)
+        ma20 = close.rolling(20).mean()
+
+        if pd.isna(ma20.iloc[-1]) or pd.isna(ma20.iloc[-6]):
+            return False
+        if not ma20.iloc[-1] > ma20.iloc[-6]:
+            return False
+
+        touched = bool((low.iloc[-3:] <= ma20.iloc[-3:] * 1.005).any())
+        if not touched:
+            return False
+
+        latest_close = float(close.iloc[-1])
+        latest_ma20 = float(ma20.iloc[-1])
+        if not (latest_ma20 < latest_close <= latest_ma20 * 1.03):
+            return False
+
+        avg_volume_20 = float(volume.iloc[-21:-1].mean())
+        if avg_volume_20 <= 0:
+            return False
+        pullback_volume_shrinking = float(volume.iloc[-3:].mean()) <= avg_volume_20
+        volume_confirmation = (
+            float(volume.iloc[-1]) >= avg_volume_20 * 1.2
+            and latest_close > float(open_.iloc[-1])
+        )
+        if not (pullback_volume_shrinking or volume_confirmation):
+            return False
+
+        _, _, hist = calculate_macd(close)
+        hist_curr = float(hist.iloc[-1])
+        hist_prev = float(hist.iloc[-2])
+        green_shrinking = hist_curr < 0 and hist_curr > hist_prev
+        turning_positive = hist_prev <= 0 < hist_curr
+        return bool(green_shrinking or turning_positive)
+    except Exception:
+        return False
+
+def find_ma20_rebound_extra_tickers(metrics_by_ticker, daily_df_by_ticker, qualified_tickers):
+    """找出候選池外、仍符合精準拉回日K條件的標的。
+
+    日K資料在主程式步驟 1 已全市場下載，因此擴大檢測範圍不需要
+    為所有股票補下載月／週K：先用既有日K篩出池外通過者，
+    主程式再只為這些少數標的下載月／週K確認長線多頭。
+    基礎門檻與候選池一致（流動性、站上季線、排除嚴重過熱與
+    爆量收低），但不套用 base_score >= 45 與前 80 名上限——
+    回檔到 MA20 的標的評分本來就可能偏低，那正是要擴大的原因。
+    回傳依 base_score 由高到低排序（無分數者排最後）。
+    """
+    qualified = set(qualified_tickers)
+    extras = []
+    for ticker, metrics in metrics_by_ticker.items():
+        if ticker in qualified or ticker not in daily_df_by_ticker:
+            continue
+        liquid_enough = (
+            metrics["avg_volume_20"] >= MIN_AVG_VOLUME_20
+            and metrics["avg_turnover_20"] >= MIN_AVG_TURNOVER_20
+        )
+        if (
+            not liquid_enough
+            or metrics["close"] < metrics["ma60"]
+            or metrics["severe_overheat"]
+            or metrics["distribution_risk"]
+        ):
+            continue
+        if check_ma20_rebound(daily_df_by_ticker[ticker]):
+            extras.append(ticker)
+    extras.sort(
+        key=lambda ticker: metrics_by_ticker[ticker].get("base_score", -1),
+        reverse=True,
+    )
+    return extras
+
+
 def check_short_reversal(df_m, df_w, df_d, df_m60, df_m30):
     """ 長多短急轉折：月週 MACD > 0，日 60k MACD 綠柱縮小，30k 股價下跌反彈 """
     try:
@@ -703,11 +802,21 @@ if __name__ == "__main__":
         f"🎯 日K初篩通過 {len(preliminary)} 檔，"
         f"取評分前 {len(qualified_tickers)} 檔進行多週期檢測。"
     )
+    # 精準拉回擴大檢測：用已下載的全市場日K先篩池外通過者，
+    # 之後只為這些標的補下載月／週K，不必整批擴大下載。
+    ma20_extra_tickers = find_ma20_rebound_extra_tickers(
+        metrics_by_ticker, daily_df_by_ticker, qualified_tickers
+    )
+    print(
+        f"🎯 精準拉回池外日K通過 {len(ma20_extra_tickers)} 檔，"
+        "將補下載月／週K確認長線多頭。"
+    )
 
     set_day, set_60m, set_30m, set_rev = set(), set(), set(), set()
     label_map = {}
     ranked_candidates = []
     strat1_matches, strat2_matches, strat3_matches, strat6_matches = [], [], [], []
+    strat7_matches = []  # 精準拉回（trytrytry 收緊版併入）
 
     if qualified_tickers:
         print("⏳ 步驟 2: 批次下載多週期 K 線資料 (30m, 60m, Weekly, Monthly)...")
@@ -754,6 +863,15 @@ if __name__ == "__main__":
                     set_rev.add(ticker)
                     strat6_matches.append(stock_label)
                     resonance_score += 1
+                # 精準拉回：月/週長多已由上方 pass_monthly/pass_weekly 把關，
+                # 流動性/過熱排除已由候選池過濾；此處只加日K檢測與標記，
+                # 不改變既有評分與共振分數。
+                if check_ma20_rebound(df_d):
+                    strat7_matches.append(stock_label)
+                    metrics["ma20_rebound"] = True
+                    metrics["setup"] = "精準拉回"
+                    if "精準拉回MA20" not in metrics["reasons"]:
+                        metrics["reasons"].insert(0, "精準拉回MA20")
 
                 final_score = min(100.0, metrics["base_score"] + resonance_score)
                 ranked_candidates.append({
@@ -763,6 +881,36 @@ if __name__ == "__main__":
                     "resonance_score": resonance_score,
                     "metrics": metrics,
                 })
+            except Exception:
+                continue
+
+    if ma20_extra_tickers:
+        # 只補月／週K（精準拉回不需要 30m/60m），確認長線多頭後
+        # 加入策略七名單；不進綜合排名，不影響既有評分與門檻。
+        extra_df_weekly = yf.download(
+            ma20_extra_tickers, period="2y", interval="1wk",
+            progress=False, auto_adjust=True,
+        )
+        extra_df_monthly = yf.download(
+            ma20_extra_tickers, period="5y", interval="1mo",
+            progress=False, auto_adjust=True,
+        )
+        for ticker in ma20_extra_tickers:
+            try:
+                df_w = extract_ticker_df(extra_df_weekly, ticker)
+                df_m = extract_ticker_df(extra_df_monthly, ticker)
+                if df_w.empty or df_m.empty:
+                    continue
+                if not (
+                    check_macd_gt_zero_and_kd_above(df_m, min_kd_val=20)
+                    and check_macd_gt_zero_and_kd_above(df_w, min_kd_val=50)
+                ):
+                    continue
+                metrics = metrics_by_ticker[ticker]
+                strat7_matches.append(
+                    format_stock_label(ticker, metrics["close"])
+                )
+                metrics["ma20_rebound"] = True
             except Exception:
                 continue
 
@@ -821,6 +969,10 @@ if __name__ == "__main__":
     if display_candidates:
         tw_msg += "\n"
 
+    tw_msg += "🚀 <b>【策略七】精準拉回（月週長多＋MA20有撐站回＋綠柱縮小）</b>\n"
+    if market_regime["label"] == "空頭":
+        tw_msg += "⚠️ <i>大盤空頭，拉回策略僅供觀察，請嚴控部位與停損</i>\n"
+    tw_msg += "↳ " + (", ".join(strat7_matches) if strat7_matches else "今日無符合標的。 💤") + "\n\n"
     tw_msg += "📈 <b>【策略一】日K MACD &gt; 0 & KD &gt; 20</b>\n↳ " + (", ".join(strat1_matches) if strat1_matches else "今日無符合標的。 💤") + "\n\n"
     tw_msg += "📈 <b>【策略二】60分K MACD趨向0軸向上 & KD &gt; 20</b>\n↳ " + (", ".join(strat2_matches) if strat2_matches else "今日無符合標的。 💤") + "\n\n"
     tw_msg += "📈 <b>【策略三】30分K MACD趨向0軸向上 & KD &gt; 20</b>\n↳ " + (", ".join(strat3_matches) if strat3_matches else "今日無符合標的。 💤") + "\n\n"

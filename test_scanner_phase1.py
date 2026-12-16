@@ -181,3 +181,117 @@ class ScheduleGuardTests(unittest.TestCase):
             "schedule", self._tw("2026-12-15T17:30:00"))[0])
         self.assertFalse(scanner.should_send_report(
             "schedule", self._tw("2026-12-15T17:31:00"))[0])
+
+
+class Ma20ReboundTests(unittest.TestCase):
+    """精準拉回（trytrytry 收緊版）日K檢測。"""
+
+    def test_touch_and_reclaim_passes(self):
+        closes = np.concatenate([
+            np.linspace(80, 116, 100),
+            [115, 113.8, 112.8, 112.2, 112.9, 113.6],
+        ])
+        self.assertTrue(scanner.check_ma20_rebound(make_ohlcv(closes)))
+
+    def test_close_below_ma20_fails(self):
+        closes = np.concatenate([
+            np.linspace(80, 116, 100),
+            [115, 113.8, 112.8, 112.2, 111.4, 110.6],
+        ])
+        df = make_ohlcv(closes)
+        ma20 = df["Close"].rolling(20).mean()
+        self.assertLess(df["Close"].iloc[-1], ma20.iloc[-1])
+        self.assertFalse(scanner.check_ma20_rebound(df))
+
+    def test_ma20_slope_down_fails(self):
+        closes = np.concatenate([
+            np.linspace(130, 102, 80),
+            np.full(15, 101.0),
+            [100.2, 99.6, 100.4, 101.2],
+        ])
+        df = make_ohlcv(closes)
+        ma20 = df["Close"].rolling(20).mean()
+        self.assertLess(ma20.iloc[-1], ma20.iloc[-6])
+        self.assertFalse(scanner.check_ma20_rebound(df))
+
+    def test_too_far_above_ma20_fails(self):
+        closes = np.concatenate([
+            np.linspace(80, 115, 95),
+            [114, 112.5, 111, 109.8, 108.8, 108.2, 112, 116],
+        ])
+        df = make_ohlcv(closes)
+        ma20 = df["Close"].rolling(20).mean()
+        self.assertGreater(df["Close"].iloc[-1], ma20.iloc[-1] * 1.03)
+        self.assertFalse(scanner.check_ma20_rebound(df))
+
+    def test_green_histogram_not_shrinking_fails(self):
+        closes = np.concatenate([
+            np.linspace(80, 112, 100),
+            [111.5, 110.8, 109.8],
+        ])
+        df = make_ohlcv(closes)
+        _, _, hist = scanner.calculate_macd(df["Close"].astype(float))
+        self.assertLess(hist.iloc[-1], hist.iloc[-2])
+        self.assertFalse(scanner.check_ma20_rebound(df))
+
+
+class Ma20ReboundExtraPoolTests(unittest.TestCase):
+    """池外擴大檢測：用已下載日K篩，不套用評分門檻與前80上限。"""
+
+    def _passing_df(self):
+        closes = np.concatenate([
+            np.linspace(80, 116, 100),
+            [115, 113.8, 112.8, 112.2, 112.9, 113.6],
+        ])
+        return make_ohlcv(closes)
+
+    def _metrics(self, **overrides):
+        metrics = {
+            "avg_volume_20": 2_000_000,
+            "avg_turnover_20": 200_000_000,
+            "close": 113.6,
+            "ma60": 100.0,
+            "severe_overheat": False,
+            "distribution_risk": False,
+            "base_score": 30.0,  # 低於候選池門檻 45，仍應被擴大檢測撈到
+        }
+        metrics.update(overrides)
+        return metrics
+
+    def test_low_score_outside_pool_is_found(self):
+        df = self._passing_df()
+        extras = scanner.find_ma20_rebound_extra_tickers(
+            {"9999.TW": self._metrics()}, {"9999.TW": df}, []
+        )
+        self.assertEqual(extras, ["9999.TW"])
+
+    def test_qualified_ticker_is_not_duplicated(self):
+        df = self._passing_df()
+        extras = scanner.find_ma20_rebound_extra_tickers(
+            {"9999.TW": self._metrics()}, {"9999.TW": df}, ["9999.TW"]
+        )
+        self.assertEqual(extras, [])
+
+    def test_illiquid_and_below_ma60_are_excluded(self):
+        df = self._passing_df()
+        metrics = {
+            "1111.TW": self._metrics(avg_volume_20=100),
+            "2222.TW": self._metrics(close=90.0),
+            "3333.TW": self._metrics(severe_overheat=True),
+        }
+        daily = {ticker: df for ticker in metrics}
+        self.assertEqual(
+            scanner.find_ma20_rebound_extra_tickers(metrics, daily, []), []
+        )
+
+    def test_extras_sorted_by_base_score(self):
+        df = self._passing_df()
+        metrics = {
+            "1111.TW": self._metrics(base_score=20.0),
+            "2222.TW": self._metrics(base_score=44.0),
+        }
+        daily = {ticker: df for ticker in metrics}
+        self.assertEqual(
+            scanner.find_ma20_rebound_extra_tickers(metrics, daily, []),
+            ["2222.TW", "1111.TW"],
+        )
