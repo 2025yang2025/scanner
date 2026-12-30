@@ -1,5 +1,6 @@
 import html
 import os
+import re
 import time
 from datetime import datetime, time as dt_time
 from zoneinfo import ZoneInfo
@@ -592,7 +593,39 @@ def split_telegram_message(message, max_length=3500):
                 remaining = remaining[cut:]
             flush()
     flush()
-    return chunks
+    return _balance_html_chunks(chunks)
+
+
+def _balance_html_chunks(chunks):
+    """Close HTML tags left open at a chunk boundary and reopen them in
+    the next chunk.
+
+    A split point can land between <b> and </b> (or <i>/<code>), which
+    makes Telegram reject the chunk with "can't parse entities: Can't
+    find end tag". Closing/reopening keeps each chunk self-contained
+    without changing the rendered report.
+    """
+    balanced = []
+    carry = []  # tags opened in earlier chunks, still open
+    for chunk in chunks:
+        if carry:
+            chunk = "".join(f"<{tag}>" for tag in carry) + chunk
+        stack = []
+        for match in re.finditer(r"<(/?)(b|i|code|u|s)>", chunk):
+            closing, tag = match.group(1), match.group(2)
+            if closing:
+                if tag in stack:
+                    while stack and stack[-1] != tag:
+                        stack.pop()
+                    if stack:
+                        stack.pop()
+            else:
+                stack.append(tag)
+        carry = stack
+        if stack:
+            chunk += "".join(f"</{tag}>" for tag in reversed(stack))
+        balanced.append(chunk)
+    return balanced
 
 
 def send_telegram_message(message, max_length=3500):
@@ -821,9 +854,9 @@ if __name__ == "__main__":
     if display_candidates:
         tw_msg += "\n"
 
-    tw_msg += "📈 <b>【策略一】日K MACD &gt; 0 & KD &gt; 20</b>\n↳ " + (", ".join(strat1_matches) if strat1_matches else "今日無符合標的。 💤") + "\n\n"
-    tw_msg += "📈 <b>【策略二】60分K MACD趨向0軸向上 & KD &gt; 20</b>\n↳ " + (", ".join(strat2_matches) if strat2_matches else "今日無符合標的。 💤") + "\n\n"
-    tw_msg += "📈 <b>【策略三】30分K MACD趨向0軸向上 & KD &gt; 20</b>\n↳ " + (", ".join(strat3_matches) if strat3_matches else "今日無符合標的。 💤") + "\n\n"
+    tw_msg += "📈 <b>【策略一】日K MACD &gt; 0 &amp; KD &gt; 20</b>\n↳ " + (", ".join(strat1_matches) if strat1_matches else "今日無符合標的。 💤") + "\n\n"
+    tw_msg += "📈 <b>【策略二】60分K MACD趨向0軸向上 &amp; KD &gt; 20</b>\n↳ " + (", ".join(strat2_matches) if strat2_matches else "今日無符合標的。 💤") + "\n\n"
+    tw_msg += "📈 <b>【策略三】30分K MACD趨向0軸向上 &amp; KD &gt; 20</b>\n↳ " + (", ".join(strat3_matches) if strat3_matches else "今日無符合標的。 💤") + "\n\n"
     tw_msg += "🎯 <b>【策略四】日分時共振 (策略一 ∩ 策略二)</b>\n↳ " + (", ".join(strat4_matches) if strat4_matches else "今日無符合標的。 💤") + "\n\n"
     tw_msg += "🔥 <b>【策略五】全短線極致共振 (策略一 ∩ 策略二 ∩ 策略三)</b>\n↳ " + (", ".join(strat5_matches) if strat5_matches else "今日無符合標的。 💤") + "\n\n"
     tw_msg += "⚡ <b>【策略六】長多短急轉折 (日60k綠柱縮 + 30k跌後反彈)</b>\n↳ " + (", ".join(strat6_matches) if strat6_matches else "今日無符合標的。 💤") + "\n"
